@@ -1,0 +1,672 @@
+// ===================================================================
+// 6-class LULC for Taherpur Upazila (Recent 1-year Sentinel-2 average)
+// - Sentinel-2 SR (HARMONIZED)
+// - 6 classes: Water, Barren, Built-up, Roads, Forest, Agriculture
+// - Multi-class models: CART, RF, GBT, NB, SVM
+// - Ensemble (majority vote) + confidence
+// - Confusion matrices + OA/Kappa + per-class PA/UA/F1
+// - OvR ROC curves + AUC per class (RF probability, test set)
+// ===================================================================
+
+// -----------------------------
+// AOI
+// -----------------------------
+var aoi = ee.FeatureCollection(
+  "projects/flood-hazard-sylhet-district/assets/CCC_Shapefile"
+);
+var aoiGeometry = aoi.geometry();
+
+Map.centerObject(aoiGeometry, 11);
+
+// -----------------------------
+// TRAINING DATA: 6 classes
+// INSTRUCTION: Replace these paths with your actual asset paths
+// OR draw training points manually using the geometry tools
+// -----------------------------
+
+
+
+// OPTION B: Manual geometry import
+// If you draw geometries manually, use this format:
+// var waterClass = water;    // draw points/polygons named 'water'
+// var barrenClass = barren;  // draw points/polygons named 'barren'
+// ... etc
+
+// Assign numeric labels (lc) - 6 classes (0-5)
+waterClass   = waterClass.map(function(f){ return f.set('lc', 0); });   // Water
+barrenClass  = barrenClass.map(function(f){ return f.set('lc', 1); });  // Barren
+builtupClass = builtupClass.map(function(f){ return f.set('lc', 2); });  // Built-up
+roadsClass   = roadsClass.map(function(f){ return f.set('lc', 3); });   // Roads
+forestClass  = forestClass.map(function(f){ return f.set('lc', 4); });  // Forest
+agriClass    = agriClass.map(function(f){ return f.set('lc', 5); });    // Agriculture
+
+// Merge all training points
+var training_points = waterClass
+  .merge(barrenClass)
+  .merge(builtupClass)
+  .merge(roadsClass)
+  .merge(forestClass)
+  .merge(agriClass);
+
+Map.addLayer(training_points, {color: 'yellow'}, 'Training Points', false);
+
+print('Total training points:', training_points.size());
+
+// ===================================================================
+// Sentinel-2 SR (HARMONIZED): recent 1-year composite
+// ===================================================================
+
+// Cloud mask for Sentinel-2 SR using QA60
+function maskS2sr(image) {
+  var qa = image.select('QA60');
+  var cloudBitMask  = 1 << 10; // clouds
+  var cirrusBitMask = 1 << 11; // cirrus
+  var mask = qa.bitwiseAnd(cloudBitMask).eq(0)
+               .and(qa.bitwiseAnd(cirrusBitMask).eq(0));
+  // Scale reflectance (Sentinel-2: 0-10000)
+  return image.updateMask(mask)
+              .divide(10000)
+              .copyProperties(image, ['system:time_start']);
+}
+
+// Add indices for Sentinel-2
+function addIndicesS2(image) {
+  // B2 Blue, B3 Green, B4 Red, B8 NIR, B11 SWIR1, B12 SWIR2
+  var ndvi  = image.normalizedDifference(['B8', 'B4']).rename('NDVI');   // NIR, Red
+  var ndbi  = image.normalizedDifference(['B11', 'B8']).rename('NDBI');  // SWIR1, NIR
+  var ndwi  = image.normalizedDifference(['B3', 'B8']).rename('NDWI');   // Green, NIR
+  var mndwi = image.normalizedDifference(['B3', 'B11']).rename('MNDWI'); // Green, SWIR1
+
+  var bsi = image.expression(
+    '((SWIR1 + RED) - (NIR + BLUE)) / ((SWIR1 + RED) + (NIR + BLUE))',
+    {
+      SWIR1: image.select('B11'),
+      RED:   image.select('B4'),
+      NIR:   image.select('B8'),
+      BLUE:  image.select('B2')
+    }).rename('BSI');
+
+  var evi = image.expression(
+    '2.5 * ((NIR - RED) / (NIR + 6 * RED - 7.5 * BLUE + 1))',
+    {
+      NIR:  image.select('B8'),
+      RED:  image.select('B4'),
+      BLUE: image.select('B2')
+    }).rename('EVI');
+
+  return image.addBands([ndvi, ndbi, ndwi, mndwi, bsi, evi]);
+}
+
+// Recent 1-year window from today
+var endDate   = ee.Date(Date.now());
+var startDate = endDate.advance(-1, 'year');
+
+print('Sentinel-2 period:', startDate.format('YYYY-MM-dd'), 'to', endDate.format('YYYY-MM-dd'));
+
+// Sentinel-2 SR (HARMONIZED) collection
+var s2 = ee.ImageCollection("COPERNICUS/S2_SR_HARMONIZED")
+  .filterBounds(aoiGeometry)
+  .filterDate(startDate, endDate)
+  .filter(ee.Filter.lte('CLOUDY_PIXEL_PERCENTAGE', 20))
+  .map(maskS2sr)
+  .map(addIndicesS2);
+
+print('S2 collection size (recent 1 year):', s2.size());
+
+// Median composite
+var composite = s2.median().clip(aoiGeometry);
+
+// Visualization
+Map.addLayer(
+  composite,
+  {bands: ['B4','B3','B2'], min: 0, max: 0.3},
+  'S2 True Color (median)',
+  true
+);
+Map.addLayer(
+  composite.select('NDVI'),
+  {min: -0.2, max: 0.8, palette: ['blue','white','green']},
+  'NDVI',
+  false
+);
+
+// ===================================================================
+// Feature set (bands + indices) - Sentinel-2
+// ===================================================================
+var bands = [
+  'B2', 'B3', 'B4', 'B8', 'B11', 'B12', // reflectance
+  'NDVI', 'NDBI', 'NDWI', 'MNDWI', 'BSI', 'EVI' // indices
+];
+
+// ===================================================================
+// Sampling & split (60/20/20)
+// ===================================================================
+var samples = composite.select(bands).sampleRegions({
+  collection: training_points,
+  properties: ['lc'],
+  scale: 10,        // Sentinel-2 resolution
+  geometries: false
+}).randomColumn('rand', 0);
+
+var train      = samples.filter(ee.Filter.lt('rand', 0.6));
+var validation = samples.filter(ee.Filter.gte('rand', 0.6))
+                        .filter(ee.Filter.lt('rand', 0.8));
+var test       = samples.filter(ee.Filter.gte('rand', 0.8));
+
+print('========================================');
+print('DATA SPLIT');
+print('Training Samples:',   train.size());
+print('Validation Samples:', validation.size());
+print('Test Samples:',       test.size());
+print('========================================');
+
+// ===================================================================
+// Class setup (6 classes)
+// ===================================================================
+var classIds   = ee.List([0, 1, 2, 3, 4, 5]);
+var classNames = ee.List([
+  'Water', 'Barren', 'Built-up', 'Roads', 'Forest', 'Agriculture'
+]);
+
+// ===================================================================
+// Helper functions: confusion matrix, metrics, area stats
+// ===================================================================
+function cmToLongFC(cm, modelName, ids, names) {
+  var A = ee.Array(cm.array());
+  var n = A.length().get([0]);
+  var idx = ee.List.sequence(0, ee.Number(n).subtract(1));
+  var feats = idx.map(function(i){
+    i = ee.Number(i);
+    return idx.map(function(j){
+      j = ee.Number(j);
+      return ee.Feature(null, {
+        model: modelName,
+        actual_id: ids.get(i),
+        actual_name: names.get(i),
+        predicted_id: ids.get(j),
+        predicted_name: names.get(j),
+        count: A.get([i, j])
+      });
+    });
+  }).flatten();
+  return ee.FeatureCollection(feats);
+}
+
+function perClassMetricsFC(cm, modelName, ids, names) {
+  var prod = ee.Array(cm.producersAccuracy());
+  var user = ee.Array(cm.consumersAccuracy());
+  var n = prod.length().get([0]);
+  var idx = ee.List.sequence(0, ee.Number(n).subtract(1));
+  var feats = idx.map(function(i){
+    i = ee.Number(i);
+    var pa = prod.get([i, 0]);
+    var ua = user.get([i, 0]);
+    var denom = ee.Number(pa).add(ee.Number(ua));
+    var f1 = ee.Algorithms.If(
+      denom.gt(0),
+      ee.Number(2).multiply(ee.Number(pa).multiply(ee.Number(ua))).divide(denom),
+      0
+    );
+    return ee.Feature(null, {
+      model: modelName,
+      class_id: ids.get(i),
+      class_name: names.get(i),
+      producer_accuracy: pa,
+      user_accuracy: ua,
+      recall: pa,
+      precision: ua,
+      f1_score: f1
+    });
+  });
+  return ee.FeatureCollection(feats);
+}
+
+function classAreaStats(classified, modelName, aoiGeom, ids, names) {
+  var pixelArea = ee.Image.pixelArea().divide(10000); // hectares
+  var feats = ids.map(function(classId){
+    classId = ee.Number(classId);
+    var mask = classified.eq(classId);
+    var area = pixelArea.updateMask(mask).reduceRegion({
+      reducer: ee.Reducer.sum(),
+      geometry: aoiGeom,
+      scale: 10,
+      maxPixels: 1e13,
+      bestEffort: true
+    }).get('area');
+    var idx = ids.indexOf(classId);
+    return ee.Feature(null, {
+      model: modelName,
+      class_id: classId,
+      class_name: names.get(idx),
+      area_hectares: area,
+      area_km2: ee.Number(area).divide(100)
+    });
+  });
+  return ee.FeatureCollection(feats);
+}
+
+// ===================================================================
+// MODELS: CART, RF, GBT, NB, SVM (multi-class)
+// ===================================================================
+var clf_CART = ee.Classifier.smileCart().setOutputMode('CLASSIFICATION');
+
+var clf_RF = ee.Classifier.smileRandomForest({
+  numberOfTrees: 1000,
+  variablesPerSplit: 3,
+  minLeafPopulation: 1,
+  bagFraction: 0.8,
+  seed: 42
+}).setOutputMode('CLASSIFICATION');
+
+var clf_GBT = ee.Classifier.smileGradientTreeBoost({
+  numberOfTrees: 300,
+  shrinkage: 0.1,
+  samplingRate: 0.7,
+  maxNodes: 64,
+  seed: 42
+}).setOutputMode('CLASSIFICATION');
+
+var clf_NB = ee.Classifier.smileNaiveBayes().setOutputMode('CLASSIFICATION');
+
+var clf_SVM = ee.Classifier.libsvm({
+  kernelType: 'RBF',
+  gamma: 0.5,
+  cost: 10
+}).setOutputMode('CLASSIFICATION');
+
+var classifiers = {
+  'CART': clf_CART,
+  'RF':   clf_RF,
+  'GBT':  clf_GBT,
+  'NB':   clf_NB,
+  'SVM':  clf_SVM
+};
+
+// Visualization palette (6 classes)
+var visParams = {
+  min: 0, max: 5,
+  palette: [
+    '0000ff', // 0 Water - Blue
+    'f4a460', // 1 Barren - Sandy Brown
+    'ff0000', // 2 Built-up - Red
+    '808080', // 3 Roads - Gray
+    '006400', // 4 Forest - Dark Green
+    '7fff00'  // 5 Agriculture - Chartreuse
+  ]
+};
+
+// ===================================================================
+// Train, classify, assess, export (multi-class)
+// ===================================================================
+var classifiedImages = [];
+var accuracyTableRows = [];
+
+Object.keys(classifiers).forEach(function(name){
+  var baseClf = classifiers[name];
+
+  var trained = baseClf.train({
+    features: train,
+    classProperty: 'lc',
+    inputProperties: bands
+  });
+
+  var classified = composite.select(bands).classify(trained)
+    .clip(aoiGeometry)
+    .rename(name + '_class');
+
+  classifiedImages.push(classified);
+  Map.addLayer(classified, visParams, 'LULC S2 - ' + name, false);
+
+  // Confusion matrices
+  var trainConf = train.classify(trained).errorMatrix('lc', 'classification');
+  var valConf   = validation.classify(trained).errorMatrix('lc', 'classification');
+  var testConf  = test.classify(trained).errorMatrix('lc', 'classification');
+
+  var trainAcc  = ee.Number(trainConf.accuracy()).multiply(100);
+  var valAcc    = ee.Number(valConf.accuracy()).multiply(100);
+  var testAcc   = ee.Number(testConf.accuracy()).multiply(100);
+  var testKappa = ee.Number(testConf.kappa()).multiply(100);
+
+  print('========================================');
+  print('[' + name + '] PERFORMANCE');
+  print('Train OA (%):',  trainAcc.format('%.2f'));
+  print('Val OA (%):',    valAcc.format('%.2f'));
+  print('Test OA (%):',   testAcc.format('%.2f'));
+  print('Test Kappa (%):', testKappa.format('%.2f'));
+  print('Test Confusion Matrix:', testConf);
+
+  // Export classified raster
+  Export.image.toDrive({
+    image: classified.toInt(),
+    description: 'LULC_CCC_S2_' + name,
+    folder: 'LandUse_S2_Recent',
+    fileNamePrefix: 'LULC_CCC_S2_' + name,
+    region: aoiGeometry,
+    scale: 10,
+    crs: 'EPSG:4326',
+    maxPixels: 1e13
+  });
+
+  // Export confusion matrix (long format)
+  Export.table.toDrive({
+    collection: cmToLongFC(testConf, name, classIds, classNames),
+    description: 'CM_S2_' + name,
+    fileNamePrefix: 'ConfusionMatrix_S2_' + name,
+    folder: 'LandUse_S2_Recent',
+    fileFormat: 'CSV'
+  });
+
+  // Export per-class metrics
+  Export.table.toDrive({
+    collection: perClassMetricsFC(testConf, name, classIds, classNames),
+    description: 'ClassMetrics_S2_' + name,
+    fileNamePrefix: 'PerClassMetrics_S2_' + name,
+    folder: 'LandUse_S2_Recent',
+    fileFormat: 'CSV'
+  });
+
+  // Export area statistics
+  Export.table.toDrive({
+    collection: classAreaStats(classified, name, aoiGeometry, classIds, classNames),
+    description: 'AreaStats_S2_' + name,
+    fileNamePrefix: 'AreaStatistics_S2_' + name,
+    folder: 'LandUse_S2_Recent',
+    fileFormat: 'CSV'
+  });
+
+  // Summary row
+  var row = ee.Feature(null, {
+    model: name,
+    period: 'recent_1year',
+    train_overall_accuracy_pct: trainAcc,
+    validation_overall_accuracy_pct: valAcc,
+    test_overall_accuracy_pct: testAcc,
+    test_kappa_pct: testKappa,
+    train_samples: train.size(),
+    validation_samples: validation.size(),
+    test_samples: test.size()
+  });
+  accuracyTableRows.push(row);
+});
+
+// ===================================================================
+// Ensemble: majority vote + confidence
+// ===================================================================
+var stack = ee.Image.cat(classifiedImages);
+var ensemble = stack.reduce(ee.Reducer.mode())
+  .clip(aoiGeometry)
+  .rename('Ensemble_mode');
+
+// Confidence = fraction of models agreeing with mode
+var agreeCount = stack.eq(ensemble).reduce(ee.Reducer.sum());
+var ensembleConfidence = agreeCount
+  .divide(classifiedImages.length)
+  .multiply(100)
+  .clip(aoiGeometry)
+  .rename('Ensemble_confidence_pct');
+
+Map.addLayer(ensemble, visParams, 'LULC S2 - Ensemble', true);
+Map.addLayer(
+  ensembleConfidence,
+  {min: 0, max: 100, palette: ['red','yellow','green']},
+  'Ensemble Confidence %',
+  false
+);
+
+// Ensemble exports
+Export.image.toDrive({
+  image: ensemble.toInt(),
+  description: 'LULC_CCC_S2_Ensemble',
+  folder: 'LandUse_S2_Recent',
+  fileNamePrefix: 'LULC_CCC_S2_Ensemble',
+  region: aoiGeometry,
+  scale: 10,
+  crs: 'EPSG:4326',
+  maxPixels: 1e13
+});
+
+Export.image.toDrive({
+  image: ensembleConfidence.toFloat(),
+  description: 'EnsembleConfidence_S2',
+  folder: 'LandUse_S2_Recent',
+  fileNamePrefix: 'EnsembleConfidence_S2_CCC',
+  region: aoiGeometry,
+  scale: 10,
+  crs: 'EPSG:4326',
+  maxPixels: 1e13
+});
+
+Export.table.toDrive({
+  collection: classAreaStats(ensemble, 'Ensemble', aoiGeometry, classIds, classNames),
+  description: 'AreaStats_S2_Ensemble',
+  fileNamePrefix: 'AreaStatistics_S2_Ensemble',
+  folder: 'LandUse_S2_Recent',
+  fileFormat: 'CSV'
+});
+
+// ===================================================================
+// Model comparison summary table
+// ===================================================================
+var accuracyTable = ee.FeatureCollection(accuracyTableRows);
+print('========================================');
+print('MODEL ACCURACY SUMMARY');
+print('========================================');
+print(accuracyTable);
+
+Export.table.toDrive({
+  collection: accuracyTable,
+  description: 'ModelComparison_S2',
+  fileNamePrefix: 'ModelComparison_S2_Summary',
+  folder: 'LandUse_S2_Recent',
+  fileFormat: 'CSV'
+});
+
+// ===================================================================
+// AUC-ROC (One-vs-Rest, RF probability)
+// ===================================================================
+
+// Create OvR binary label
+function makeBinaryLabel(fc, classId, labelName){
+  classId = ee.Number(classId);
+  labelName = ee.String(labelName);
+  return fc.map(function(f){
+    var isPos = ee.Number(ee.Algorithms.If(
+      ee.Number(f.get('lc')).eq(classId), 1, 0
+    ));
+    return f.set(labelName, isPos);
+  });
+}
+
+// ROC + AUC from probability samples
+function computeRocAuc(samplesWithProb, probCol, labelCol, nThresholds){
+  nThresholds = ee.Number(nThresholds);
+  var P = samplesWithProb.filter(ee.Filter.eq(labelCol, 1)).size();
+  var N = samplesWithProb.filter(ee.Filter.eq(labelCol, 0)).size();
+
+  var thresholds = ee.List.sequence(0, 1,
+    ee.Number(1).divide(nThresholds.subtract(1)));
+
+  var rocFC = ee.FeatureCollection(thresholds.map(function(t){
+    t = ee.Number(t);
+    var predictedPos = samplesWithProb.filter(ee.Filter.gte(probCol, t));
+
+    var TP = predictedPos.filter(ee.Filter.eq(labelCol, 1)).size();
+    var FP = predictedPos.filter(ee.Filter.eq(labelCol, 0)).size();
+
+    var TPR = ee.Algorithms.If(P.gt(0), ee.Number(TP).divide(P), 0);
+    var FPR = ee.Algorithms.If(N.gt(0), ee.Number(FP).divide(N), 0);
+
+    return ee.Feature(null, {
+      threshold: t,
+      TPR: TPR,
+      FPR: FPR
+    });
+  }));
+
+  // Trapezoidal AUC
+  var sorted = rocFC.sort('FPR');
+  var xs = ee.List(sorted.aggregate_array('FPR'));
+  var ys = ee.List(sorted.aggregate_array('TPR'));
+  var count = xs.size();
+
+  var auc = ee.List.sequence(1, count.subtract(1)).iterate(function(i, acc){
+    i = ee.Number(i);
+    var x1 = ee.Number(xs.get(i.subtract(1)));
+    var y1 = ee.Number(ys.get(i.subtract(1)));
+    var x2 = ee.Number(xs.get(i));
+    var y2 = ee.Number(ys.get(i));
+    var trap = x2.subtract(x1).multiply(y1.add(y2).divide(2));
+    return ee.Number(acc).add(trap);
+  }, ee.Number(0));
+  auc = ee.Number(auc);
+
+  return {rocFC: sorted, auc: auc};
+}
+
+var ovrAucRows = [];
+var ovrProbBands = [];
+
+// Process each class for OvR ROC
+classIds.getInfo().forEach(function(cid, idx){
+  var className = classNames.get(idx);
+
+  var trainBin = makeBinaryLabel(train, cid, 'label');
+  var testBin  = makeBinaryLabel(test,  cid, 'label');
+
+  // RF probability classifier (binary)
+  var rfProb = ee.Classifier.smileRandomForest({
+    numberOfTrees: 1000,
+    variablesPerSplit: 3,
+    minLeafPopulation: 1,
+    bagFraction: 0.8,
+    seed: 42
+  }).setOutputMode('PROBABILITY').train({
+    features: trainBin,
+    classProperty: 'label',
+    inputProperties: bands
+  });
+
+  var testWithProb = testBin.classify(rfProb, 'prob');
+
+  var roc = computeRocAuc(testWithProb, 'prob', 'label', 101);
+  var auc = ee.Number(roc.auc).multiply(100); // percent
+
+  print('AUC (%) - OvR RF for ' + className.getInfo() + ':', auc.format('%.2f'));
+
+  var aucFeat = ee.Feature(null, {
+    class_id: cid,
+    class_name: className,
+    auc_pct: auc
+  });
+  ovrAucRows.push(aucFeat);
+
+  // Export ROC curve
+  Export.table.toDrive({
+    collection: ee.FeatureCollection(roc.rocFC),
+    description: 'ROC_S2_OvR_RF_class_' + cid,
+    fileNamePrefix: 'ROC_S2_OvR_RF_class_' + cid,
+    folder: 'LandUse_S2_Recent',
+    fileFormat: 'CSV'
+  });
+
+  // Probability map per class
+  var probBandName = ee.String('Prob_RF_OvR_class_').cat(ee.Number(cid).format());
+  var probImage = composite.select(bands).classify(rfProb).rename(probBandName);
+  ovrProbBands.push(probImage);
+});
+
+// AUC summary table
+var ovrAucTable = ee.FeatureCollection(ovrAucRows);
+print('========================================');
+print('OvR RF AUC Summary (Test Set)');
+print('========================================');
+print(ovrAucTable);
+
+Export.table.toDrive({
+  collection: ovrAucTable,
+  description: 'AUC_S2_OvR_RF_Summary',
+  fileNamePrefix: 'AUC_S2_OvR_RF_Summary',
+  folder: 'LandUse_S2_Recent',
+  fileFormat: 'CSV'
+});
+
+// Probability maps visualization
+var probStack = ee.Image.cat(ovrProbBands).clip(aoiGeometry);
+Map.addLayer(probStack.select('Prob_RF_OvR_class_0'),
+  {min: 0, max: 1, palette: ['white','blue']}, 'P(Water)', false);
+Map.addLayer(probStack.select('Prob_RF_OvR_class_2'),
+  {min: 0, max: 1, palette: ['white','red']}, 'P(Built-up)', false);
+Map.addLayer(probStack.select('Prob_RF_OvR_class_4'),
+  {min: 0, max: 1, palette: ['white','green']}, 'P(Forest)', false);
+
+// ===================================================================
+// Feature importance (RF, multi-class)
+// ===================================================================
+var rf_trained = ee.Classifier.smileRandomForest({
+  numberOfTrees: 1000,
+  variablesPerSplit: 3,
+  minLeafPopulation: 1,
+  bagFraction: 0.8,
+  seed: 42
+}).train({
+  features: train,
+  classProperty: 'lc',
+  inputProperties: bands
+});
+
+var importance = ee.Dictionary(rf_trained.explain());
+print('========================================');
+print('RANDOM FOREST - FEATURE IMPORTANCE');
+print('========================================');
+print(importance.get('importance'));
+
+var importanceList = ee.List(importance.get('importance'));
+var bandList = ee.List(bands);
+var importanceFeatures = bandList.map(function(band, idx){
+  return ee.Feature(null, {
+    feature: band,
+    importance: importanceList.get(idx),
+    rank: ee.Number(idx).add(1)
+  });
+});
+
+Export.table.toDrive({
+  collection: ee.FeatureCollection(importanceFeatures),
+  description: 'RF_FeatureImportance_S2',
+  fileNamePrefix: 'RF_FeatureImportance_S2',
+  folder: 'LandUse_S2_Recent',
+  fileFormat: 'CSV'
+});
+
+// ===================================================================
+// Legend
+// ===================================================================
+print('========================================');
+print('CLASS LEGEND (6 classes)');
+print('========================================');
+print('0 - Water (Blue)');
+print('1 - Barren (Sandy Brown)');
+print('2 - Built-up (Red)');
+print('3 - Roads (Gray)');
+print('4 - Forest (Dark Green)');
+print('5 - Agriculture (Chartreuse)');
+print('========================================');
+
+// ===================================================================
+// Final Summary
+// ===================================================================
+print('========================================');
+print('CLASSIFICATION COMPLETE');
+print('========================================');
+print('Satellite: Sentinel-2 SR (HARMONIZED)');
+print('Resolution: 10 m');
+print('Time Period: Latest 1 year');
+print('AOI: CCC Shapefile');
+print('Classes: 6 (Water, Barren, Built-up, Roads, Forest, Agriculture)');
+print('Models: CART, RF, GBT, NB, SVM + Ensemble');
+print('========================================');
+print('NEXT STEPS:');
+print('1. Check the Console for accuracy metrics');
+print('2. Go to Tasks tab to run all exports');
+print('3. Results will be saved to Google Drive: LandUse_S2_Recent');
+print('========================================');
